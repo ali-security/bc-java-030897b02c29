@@ -7,10 +7,12 @@ import java.io.ObjectOutputStream;
 import java.math.BigInteger;
 import java.security.AlgorithmParameterGenerator;
 import java.security.AlgorithmParameters;
+import java.security.InvalidKeyException;
 import java.security.Key;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.PublicKey;
 import java.security.SecureRandom;
 import java.security.Security;
 import java.security.interfaces.ECPrivateKey;
@@ -18,6 +20,7 @@ import java.security.interfaces.ECPublicKey;
 import java.security.spec.ECFieldFp;
 import java.security.spec.ECParameterSpec;
 import java.security.spec.EllipticCurve;
+import java.security.spec.InvalidKeySpecException;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.X509EncodedKeySpec;
 
@@ -31,7 +34,12 @@ import javax.crypto.spec.DHParameterSpec;
 import javax.crypto.spec.DHPrivateKeySpec;
 import javax.crypto.spec.DHPublicKeySpec;
 
+import org.bouncycastle.asn1.ASN1Integer;
 import org.bouncycastle.asn1.pkcs.PKCSObjectIdentifiers;
+import org.bouncycastle.asn1.x509.AlgorithmIdentifier;
+import org.bouncycastle.asn1.x509.SubjectPublicKeyInfo;
+import org.bouncycastle.asn1.x9.DomainParameters;
+import org.bouncycastle.asn1.x9.X9ObjectIdentifiers;
 import org.bouncycastle.jcajce.provider.config.ConfigurableProvider;
 import org.bouncycastle.jce.ECNamedCurveTable;
 import org.bouncycastle.jce.ECPointUtil;
@@ -814,6 +822,123 @@ public class DHTest
         }
     }
 
+    private void testInvalidPeerKey()
+        throws Exception
+    {
+        // A peer DH public value outside [2, p-2] (0, 1, p-1, p, ...) confines the shared secret to a
+        // trivially small set, so KeyAgreement must refuse it.
+        KeyFactory kFact = KeyFactory.getInstance("DH", "BC");
+        KeyPairGenerator keyGen = KeyPairGenerator.getInstance("DH", "BC");
+
+        keyGen.initialize(new DHParameterSpec(p512, g512));
+
+        KeyPair kp = keyGen.generateKeyPair();
+
+        BigInteger one = BigInteger.valueOf(1);
+        BigInteger[] weakValues = new BigInteger[]{ BigInteger.valueOf(0), one, p512.subtract(one), p512,
+            p512.add(one), one.negate() };
+
+        for (int i = 0; i != weakValues.length; i++)
+        {
+            final BigInteger weakY = weakValues[i];
+
+            try
+            {
+                kFact.generatePublic(new DHPublicKeySpec(weakY, p512, g512));
+                fail("KeyFactory accepted weak public value " + weakY);
+            }
+            catch (InvalidKeySpecException e)
+            {
+                isTrue("wrong message: " + e.getMessage(), "invalid DH public key".equals(e.getMessage()));
+            }
+
+            KeyAgreement agreement = KeyAgreement.getInstance("DH", "BC");
+
+            agreement.init(kp.getPrivate());
+
+            try
+            {
+                agreement.doPhase(new DHPublicKey()
+                {
+                    public BigInteger getY()
+                    {
+                        return weakY;
+                    }
+
+                    public DHParameterSpec getParams()
+                    {
+                        return new DHParameterSpec(p512, g512);
+                    }
+
+                    public String getAlgorithm()
+                    {
+                        return "DH";
+                    }
+
+                    public String getFormat()
+                    {
+                        return null;
+                    }
+
+                    public byte[] getEncoded()
+                    {
+                        return null;
+                    }
+                }, true);
+                fail("KeyAgreement accepted weak public value " + weakY);
+            }
+            catch (InvalidKeyException e)
+            {
+                isTrue("wrong message: " + e.getMessage(), "Invalid DH PublicKey".equals(e.getMessage()));
+            }
+        }
+
+        // An X9.42 (dhpublicnumber) key carries q, so a value in range but outside the order-q
+        // subgroup must be refused when the key is decoded: 46 has order 3 modulo 103, q = 17.
+        BigInteger x942P = BigInteger.valueOf(103);
+        BigInteger x942Q = BigInteger.valueOf(17);
+        BigInteger x942G = BigInteger.valueOf(64);
+        AlgorithmIdentifier x942AlgId = new AlgorithmIdentifier(X9ObjectIdentifiers.dhpublicnumber,
+            new DomainParameters(x942P, x942G, x942Q, null, null));
+
+        PublicKey x942Pub = kFact.generatePublic(new X509EncodedKeySpec(
+            new SubjectPublicKeyInfo(x942AlgId, new ASN1Integer(x942G.modPow(BigInteger.valueOf(5), x942P))).getEncoded()));
+        isTrue("X9.42 subgroup key not decoded", x942Pub instanceof DHPublicKey);
+
+        try
+        {
+            kFact.generatePublic(new X509EncodedKeySpec(
+                new SubjectPublicKeyInfo(x942AlgId, new ASN1Integer(46)).getEncoded()));
+            fail("KeyFactory accepted an X9.42 public value outside the q subgroup");
+        }
+        catch (InvalidKeySpecException e)
+        {
+            // expected
+        }
+
+        // An in-range peer value of small order (46 has order 3 modulo 103) met by a private value
+        // that is a multiple of that order gives a shared key of 1, which must be refused too.
+        BigInteger p = BigInteger.valueOf(103);
+        BigInteger g = BigInteger.valueOf(2);
+
+        Key priv = kFact.generatePrivate(new DHPrivateKeySpec(BigInteger.valueOf(6), p, g));
+        Key smallOrderPub = kFact.generatePublic(new DHPublicKeySpec(BigInteger.valueOf(46), p, g));
+
+        KeyAgreement agreement = KeyAgreement.getInstance("DH", "BC");
+
+        agreement.init(priv);
+
+        try
+        {
+            agreement.doPhase(smallOrderPub, true);
+            fail("KeyAgreement accepted a shared key of 1");
+        }
+        catch (InvalidKeyException e)
+        {
+            isTrue("wrong message: " + e.getMessage(), "Shared key can't be 1".equals(e.getMessage()));
+        }
+    }
+
     private void testEnc()
         throws Exception
     {
@@ -982,6 +1107,7 @@ public class DHTest
         testDESAndDESede(g768, p768);
         testInitialise();
         testSmallSecret();
+        testInvalidPeerKey();
         testConfig();
     }
 
